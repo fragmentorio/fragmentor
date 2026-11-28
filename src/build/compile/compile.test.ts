@@ -144,6 +144,27 @@ test("compile: a component rendering itself through a reference loop stops at MA
   assert.ok(html.includes("<!-- too deep: page -->"));
 });
 
+test("compile: nested fragments keep their order and the template's own comments", () => {
+  const sections = Array.from({ length: 12 }, (_, i) => ({ _type: "faq", question: `Q${i}` }));
+  const sources = [
+    ...schemas,
+    file("components/page.html", `<main><!-- 0 --><div x-bind="sections"></div></main>`),
+    file("components/faq.html", `<p x-bind="question"></p>`),
+    file("documents/index.json", JSON.stringify({ _type: "page", sections })),
+  ];
+  assert.equal(page(sources, "/index.html"), `<main><!-- 0 --><div>${sections.map((s) => `<p>${s.question}</p>`).join("")}</div></main>`);
+});
+
+test("compile: text that looks like a parked fragment stays text", () => {
+  const sources = [
+    ...schemas,
+    file("components/page.html", `<main x-bind="sections"></main>`),
+    file("components/faq.html", `<p x-bind="question"></p>`),
+    file("documents/index.json", JSON.stringify({ _type: "page", sections: [{ _type: "faq", question: "<!--fragmentor-slot:0-->" }, { _type: "faq", question: "B" }] })),
+  ];
+  assert.equal(page(sources, "/index.html"), `<main><p>&lt;!--fragmentor-slot:0--&gt;</p><p>B</p></main>`);
+});
+
 test("compile: the most specific component wins inside its ancestors", () => {
   const sources = [
     ...schemas,
@@ -167,7 +188,7 @@ test("compile: reserved fragments without a component render as their tag, with 
     file("components/page.html", `<article x-bind="body"></article>`),
     file("documents/index.json", JSON.stringify({ _type: "page", body })),
   ];
-  assert.equal(page(sources, "/index.html"), `<article><p><strong>a &lt; b</strong><a href="/x"><u>link</u></a></p><p></p><img src="/logo.png" alt="Logo"></article>`);
+  assert.equal(page(sources, "/index.html"), `<article><p><strong>a &lt; b</strong><a href="/x"><u>link</u></a></p><p></p><img src="/logo.png" alt="Logo"/></article>`);
 });
 
 test("compile: a project component overrides a reserved type", () => {

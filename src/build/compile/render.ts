@@ -108,6 +108,10 @@ function fallback(fragment: Record<string, unknown>, render: (fragment: Record<s
  */
 export const MAX_DEPTH = 32;
 
+/* What a parked fragment's comment starts with (see `draw`). Text can't forge one: serializing escapes its "<" */
+const SLOT = "fragmentor-slot:";
+const SLOTS = new RegExp(`<!--${SLOT}(\\d+)-->`, "g");
+
 /* Each component's template after `annotate` (dev only) and `extract`, indexed by `Number(dev)`. Weak, so it's freed with the components of a compile */
 const templates = [new WeakMap<Component, Rendered>(), new WeakMap<Component, Rendered>()];
 
@@ -171,9 +175,16 @@ export function render(document: Record<string, unknown>, components: Component[
     Object.assign(assets, template.assets);
     memo?.add(template.assets);
     const parsed = parse(template.html);
-    apply(parsed, fragment, { evaluate: scoped, render: nested, mark });
+    /* A nested fragment is parked as a comment and spliced back into the output, so each parent doesn't parse and serialize it again */
+    const parked: string[] = [];
+    const park = (child: Record<string, unknown>) => {
+      const html = nested(child);
+      return html === undefined ? undefined : `<!--${SLOT}${parked.push(html) - 1}-->`;
+    };
+    apply(parsed, fragment, { evaluate: scoped, render: park, mark });
     for (const el of parsed.children) mark(el, fragment);
-    return parsed.toString();
+    const out = parsed.toString();
+    return parked.length ? out.replace(SLOTS, (_, i) => parked[Number(i)]!) : out;
   };
 
   return { html: go(document, []) ?? `<!-- unresolved type: ${String(document._type)} -->`, assets };
