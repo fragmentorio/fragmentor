@@ -106,7 +106,7 @@ function fallback(fragment: Record<string, unknown>, render: (fragment: Record<s
  * reference leading to itself (a product card rendering its recommendations as cards, ...) would recurse until the stack
  * overflows. Real pages nest a handful of levels, this only stops runaway loops.
  */
-export const MAX_DEPTH = 32;
+export const MAX_DEPTH = 16;
 
 /* What a parked fragment's comment starts with (see `draw`). Text can't forge one: serializing escapes its "<" */
 const SLOT = "fragmentor-slot:";
