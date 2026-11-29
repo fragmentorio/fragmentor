@@ -31,14 +31,17 @@ export function resolve({ document, references }: { document: Document; referenc
 export function resolver({ references }: { references: Document[] }): (document: Document) => Resolve<Document> {
   const byId = new Map(references.map(d => [d._id, d]));
   const resolved = new Map<string, Record<string, unknown>>();
+  /* Documents linked but not filled yet, with the object each one fills */
+  const pending: [Document, Record<string, unknown>][] = [];
 
-  /* The object is registered before its fields are filled, so a reference back to it, at any depth, gets this same object */
+  /* The object is registered before its fields are filled, so a reference back to it, at any depth, gets this same object.
+     Filling waits in `pending` instead of recursing, so a long chain of references can't overflow the stack */
   const link = (doc: Document): Record<string, unknown> => {
     const existing = resolved.get(doc._id);
     if (existing) return existing;
     const target: Record<string, unknown> = {};
     resolved.set(doc._id, target);
-    for (const [key, value] of Object.entries(doc)) target[key] = walk(value);
+    pending.push([doc, target]);
     return target;
   };
 
@@ -52,8 +55,16 @@ export function resolver({ references }: { references: Document[] }): (document:
     return value;
   };
 
-  /* A document reached earlier through a reference is already linked, so it comes back as that same object */
-  return (document) => link(document) as Resolve<Document>;
+  /* A document reached earlier through a reference is already linked, so it comes back as that same object.
+     Every document it reaches is filled before it's returned */
+  return (document) => {
+    const target = link(document);
+    for (let next = pending.pop(); next; next = pending.pop()) {
+      const [doc, object] = next;
+      for (const [key, value] of Object.entries(doc)) object[key] = walk(value);
+    }
+    return target as Resolve<Document>;
+  };
 }
 
 /* Past this many documents, filling an empty references field without a max is a warning: every page that renders it renders them all */

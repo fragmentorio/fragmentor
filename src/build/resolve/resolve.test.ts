@@ -27,6 +27,15 @@ test("resolve: a loop points back at the same object instead of nesting forever"
   assert.equal(out.menu.links[0], out);
 });
 
+test("resolve: a long chain of references resolves to its end instead of overflowing the stack", () => {
+  const length = 100_000;
+  const posts = Array.from({ length }, (_, i) => doc(`p${i}`, "post", { title: `Post ${i}`, next: i + 1 < length ? { _ref: `p${i + 1}` } : null }));
+  let post = resolve({ document: posts[0], references: posts }) as Record<string, any>;
+  for (let i = 1; i < length; i++) post = post.next;
+  assert.equal(post.title, `Post ${length - 1}`);
+  assert.equal(post.next, null);
+});
+
 test("complete: fills a non-nullable null reference with an allowed candidate, leaves a nullable one", () => {
   const schema = { _type: "post", fields: {
     author: { type: "reference", allow: ["author"], nullable: false, default: null },
