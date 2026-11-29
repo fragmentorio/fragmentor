@@ -1,5 +1,5 @@
 import { SCRIPTS } from "../compile/assets.js";
-import type { Parser } from "../compile/render.js";
+import type { Elem, Parser } from "../compile/render.js";
 import { sha256 } from "../../utils/hash.js";
 
 type Sharp = typeof import("sharp").default;
@@ -12,6 +12,9 @@ const WIDTHS = [640, 1280, 1920];
 
 /* Images worth re-encoding. GIF (animation), SVG (vector) and ICO stay as they are */
 const RASTER = /\.(png|jpe?g|webp)$/i;
+
+/* What an <img> pass looks at, in order: comments and the raw text of script/style/textarea/title and the content of template (skipped), <picture> and </picture> (group 2 is the slash) and <img> tags, whose attributes may hold quoted ">" */
+const MARKUP = /<!--[\s\S]*?-->|<(script|style|textarea|title|template)\b[\s\S]*?<\/\1\s*>|<(\/?)picture\b(?:"[^"]*"|'[^']*'|[^"'>])*>|<img(?=[\s/>])(?:"[^"]*"|'[^']*'|[^"'>])*>/gi;
 
 /* Text files esbuild minifies, except ones that already are (e.g. "/vendor/htmx.min.js") */
 const MINIFIABLE = /\.(css|m?js)$/i;
@@ -58,7 +61,7 @@ async function variants(sharp: Sharp, bytes: Buffer): Promise<{ path: string; wi
  * 3. Gives every `<img>` loading hints: the page's first one `fetchpriority="high"` (likely its largest paint), every other one `loading="lazy"` and
  *    `decoding="async"`, and `sizes` along with a `srcset` ("auto" for a lazy one, so it picks by its rendered width). An attribute already set is kept.
  * esbuild and sharp are optional: without one, its step is skipped with a warning. A file that fails is kept as is with a warning, so nothing fails a build.
- * A page without images is left untouched, any other one is reserialized by `parse`.
+ * Only the `<img>` tags of a page are changed, each one parsed by `parse` (and once for all the pages that repeat it), the rest of the page stays as it is.
  * @param files Every output file by path: text, bytes, or null for a binary whose bytes live elsewhere.
  * @param options.parse Parses a page's HTML (linkedom).
  * @param options.read Reads a null file's bytes (e.g. from storage), by its output path.
@@ -87,40 +90,61 @@ export async function optimize<T extends File>(files: Record<string, T>, { parse
 
   /* Each image's variants by its path, encoded once however many pages show it. One at a time, since a large photo takes a lot of memory to decode */
   const encoded = new Map<string, { path: string; width: number }[]>();
+  /* One <img>, tuned as the loading hints and encodings above describe. `first` is the page's first image, `pictured` one inside a <picture> */
+  const tune = async (img: Elem, first: boolean, pictured: boolean) => {
+    if (first && img.getAttribute("loading") === null && img.getAttribute("fetchpriority") === null) img.setAttribute("fetchpriority", "high");
+    if (!first && img.getAttribute("loading") === null) img.setAttribute("loading", "lazy");
+    if (!first && img.getAttribute("decoding") === null) img.setAttribute("decoding", "async");
+
+    const src = local(img.getAttribute("src"));
+    if (!sharp || !src || !RASTER.test(src) || !(src in files) || img.getAttribute("srcset") !== null || pictured) return;
+    let list = encoded.get(src);
+    if (!list) {
+      try {
+        const stored = files[src];
+        const bytes = Buffer.isBuffer(stored) ? stored : stored === null && read ? await read(src) : null;
+        const encodings = bytes ? await variants(sharp, bytes) : [];
+        for (const variant of encodings) if (!(variant.path in out)) out[variant.path] = variant.data;
+        list = encodings;
+      } catch (e) {
+        warnings.push(`${src}: not optimized, ${(e as Error).message}`);
+        list = [];
+      }
+      encoded.set(src, list);
+    }
+    if (!list.length) return;
+    img.setAttribute("src", list[list.length - 1].path);
+    img.setAttribute("srcset", list.map((v) => `${v.path} ${v.width}w`).join(", "));
+    if (img.getAttribute("sizes") === null) img.setAttribute("sizes", img.getAttribute("loading") === "lazy" ? "auto, 100vw" : "100vw");
+  };
+
+  /* Each <img> tag as written, tuned once however many pages repeat it (only its position on the page can differ, hence the key) */
+  const tags = new Map<string, string>();
+  const retag = async (tag: string, first: boolean, pictured: boolean) => {
+    const key = `${+first}${+pictured}${tag}`;
+    let done = tags.get(key);
+    if (done === undefined) {
+      const parsed = parse(tag);
+      const [img] = parsed.querySelectorAll("img");
+      if (img) await tune(img, first, pictured);
+      tags.set(key, (done = parsed.toString()));
+    }
+    return done;
+  };
+
+  /* Only <img> tags are edited, so they're found in the text, skipping comments and the raw text of <script>, <style> and the like, and tracking <picture> on the way. Pages are never parsed whole: that took longer than everything else together on a page with a long list */
   for (const [path, data] of Object.entries(files)) {
     if (data === null || !/\.html$/i.test(path)) continue;
-    const document = parse(text(data));
-    const images = [...document.querySelectorAll("img")];
-    if (!images.length) continue;
-    const pictured = new Set(document.querySelectorAll("picture img"));
-
-    for (const [i, img] of images.entries()) {
-      if (i === 0 && img.getAttribute("loading") === null && img.getAttribute("fetchpriority") === null) img.setAttribute("fetchpriority", "high");
-      if (i > 0 && img.getAttribute("loading") === null) img.setAttribute("loading", "lazy");
-      if (i > 0 && img.getAttribute("decoding") === null) img.setAttribute("decoding", "async");
-
-      const src = local(img.getAttribute("src"));
-      if (!sharp || !src || !RASTER.test(src) || !(src in files) || img.getAttribute("srcset") !== null || pictured.has(img)) continue;
-      let list = encoded.get(src);
-      if (!list) {
-        try {
-          const stored = files[src];
-          const bytes = Buffer.isBuffer(stored) ? stored : stored === null && read ? await read(src) : null;
-          const encodings = bytes ? await variants(sharp, bytes) : [];
-          for (const variant of encodings) if (!(variant.path in out)) out[variant.path] = variant.data;
-          list = encodings;
-        } catch (e) {
-          warnings.push(`${src}: not optimized, ${(e as Error).message}`);
-          list = [];
-        }
-        encoded.set(src, list);
+    const html = text(data);
+    let page = "", at = 0, depth = 0, count = 0;
+    for (const m of html.matchAll(MARKUP)) {
+      if (m[2] !== undefined) depth += m[2] ? -1 : 1;
+      else if (m[0][1] === "i" || m[0][1] === "I") {
+        page += html.slice(at, m.index) + (await retag(m[0], count++ === 0, depth > 0));
+        at = m.index + m[0].length;
       }
-      if (!list.length) continue;
-      img.setAttribute("src", list[list.length - 1].path);
-      img.setAttribute("srcset", list.map((v) => `${v.path} ${v.width}w`).join(", "));
-      if (img.getAttribute("sizes") === null) img.setAttribute("sizes", img.getAttribute("loading") === "lazy" ? "auto, 100vw" : "100vw");
     }
-    out[path] = same(data, document.toString());
+    if (count) out[path] = same(data, page + html.slice(at));
   }
 
   return { files: out, warnings };
